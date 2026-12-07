@@ -35,7 +35,7 @@ const MAX_Y = (BG_H - H) / 2;        // 상하 최대 이동량 (1060)
 
 // ---- 처음으로 버튼 (우하단, 위치 고정) ----
 const HOME_RIGHT = 200;              // 오른쪽 여백
-const HOME_BOTTOM = 360;             // 아래 여백 (카메라 미리보기와 안 겹치게. 자유롭게 조절)
+const HOME_BOTTOM = 460;             // 아래 여백 (카메라 미리보기와 안 겹치게. 자유롭게 조절)
 
 // ---- 공통 ----
 const BTN_MARGIN = 80;               // 버튼 "근처"로 인정할 여유 범위
@@ -121,6 +121,8 @@ const DETECT_CONF = 0.35;            // 얼굴/손 인식 최소 신뢰도 (기�
 
 // ---- 뒤에 지나가는 사람 무시 ----
 const MIN_FACE = 0.16;               // 얼굴 가로폭이 카메라 화면의 이 비율보다 작으면(=멀리 있으면) 무시. 클수록 가까운 사람만
+const STEADY_MS = 700;               // 가까이 선 사람이 이 시간(ms) 가만히 있으면 체험 시작 (안경과 무관)
+const STEADY_SPEED = 0.30;           // 얼굴 이동 속도(카메라 폭/초)가 이보다 빠르면 지나가는 사람으로 보고 무시
 const MIN_HAND_RATIO = 0.35;         // 손 크기 ÷ 얼굴 크기가 이보다 작으면(=멀리 있는 사람 손) 무시
 const SHOW_DEBUG_AT_START = true;    // 우측 하단 카메라 미리보기 (d 키로 켜기/끄기)
 /* ==================================================================== */
@@ -141,6 +143,7 @@ let yawBase = 0, pitchBase = 0.58, lastYaw = 0, lastPitch = 0.58;
 let viewX = 0, viewY = 0;
 let locked = false, activeSince = 0, lastSeen = 0;   // 관람객 확정 상태
 let homeIn = false, homeStart = 0, homeProg = 0;   // 처음으로 버튼
+let glassesOn = false, okSince = 0, lastOk = 0, lastFacePos = null, lastFaceT = 0, faceSpeed = 0;   // 사람 인식/안경 표시 상태
 let lastFace = null;                 // 지금 따라가고 있는 사람 얼굴 위치(0~1)
 let fingers = [];                    // 화면 좌표(5120x2880)의 검지 끝
 let holdStart = 0, lastClick = -1e9, inside = false;
@@ -275,6 +278,15 @@ function track() {
     const close = cands.filter(c => Math.hypot(c.cx - lastFace.x, c.cy - lastFace.y) < 0.2);
     if (close.length) target = biggest(close);
   }
+  if (target) {                                                     // 얼굴이 얼마나 빨리 움직이는지
+    if (lastFacePos && now - lastFaceT < 500) {
+      const dt = Math.max((now - lastFaceT) / 1000, 0.016);
+      const sp = Math.hypot((target.cx - lastFacePos.x) * vw, (target.cy - lastFacePos.y) * vh) / vw / dt;
+      faceSpeed += (sp - faceSpeed) * 0.25;
+    } else faceSpeed = 0;
+    lastFacePos = { x: target.cx, y: target.cy }; lastFaceT = now;
+  } else { lastFacePos = null; faceSpeed = 0; }
+  const steady = faceSpeed < STEADY_SPEED;
   let best = null;
   if (target) {
     // 확정된 관람객이 있으면 그 사람 위치 근처 얼굴만 인정 (다른 사람이 들어와도 무시)
@@ -286,17 +298,20 @@ function track() {
   } else if (!locked) lastFace = null;
   const raw = best ? best.score : 0;
   gScore += (raw - gScore) * 0.25;
+  glassesOn = glassesOn ? gScore > GLASSES_ON * GLASSES_OFF_RATIO : gScore > GLASSES_ON;   // 안경 인식은 안내 문구 표시용일 뿐, 작동과는 무관
   const wasActive = gActive;
-  const tnow = performance.now();
-  if (locked) {                                                     // 확정된 관람객: 안경 점수는 안 보고, 화면 밖으로 나가면 해제
+  const tnow = now;
+  if (locked) {                                                     // 확정된 관람객: 화면 밖으로 나가면 해제
     if (best || busy()) lastSeen = tnow;                            // 영상·전환 중에는 해제하지 않음
-    if (tnow - lastSeen > LEAVE_MS) { locked = false; gActive = false; gScore = 0; activeSince = 0; lastFace = null; }
+    if (tnow - lastSeen > LEAVE_MS) { locked = false; gActive = false; gScore = 0; activeSince = 0; okSince = 0; lastFace = null; }
   } else {
-    gActive = gActive ? gScore > GLASSES_ON * GLASSES_OFF_RATIO : gScore > GLASSES_ON;
+    if (best && steady) { if (!okSince) okSince = tnow; if (tnow - okSince > STEADY_MS) gActive = true; }   // 가까이 서서 가만히 있는 사람
+    else if (!gActive) okSince = 0;
     if (gActive) {
-      if (!activeSince) activeSince = tnow;
-      if (tnow - activeSince > LOCK_AFTER_MS) { locked = true; lastSeen = tnow; }   // 몇 초 이어지면 확정
-    } else activeSince = 0;
+      if (best) lastOk = tnow;
+      if (tnow - lastOk > 1500) { gActive = false; activeSince = 0; okSince = 0; }                     // 잠깐 안 보이는 건 봐줌
+      else { if (!activeSince) activeSince = tnow; if (tnow - activeSince > LOCK_AFTER_MS) { locked = true; lastSeen = tnow; } }
+    }
   }
   if (forceGlasses) gActive = true;
 
@@ -347,7 +362,6 @@ window.setup = function () {
   Object.values(VIDEOS_AFTER).flat().forEach(getVideo);            // 영상 미리 준비
   sceneStart = millis();
   createCanvas(windowWidth, windowHeight);
-  textFont("Apple SD Gothic Neo, Malgun Gothic, sans-serif");
   init();
 };
 window.windowResized = () => resizeCanvas(windowWidth, windowHeight);
@@ -535,19 +549,9 @@ window.draw = function () {
 
   if (missing.length) {                                             // 파일 못 불러옴 경고
     noStroke(); fill(200, 0, 0, 220); rect(100, 100, W - 200, 130, 30);
-    fill(255); textAlign(CENTER, CENTER); textSize(48);
-    text("불러오지 못한 파일: " + missing.join(", "), W / 2, 165);
+    txt("불러오지 못한 파일: " + missing.join(", "), W / 2, 165, 48, 700, "#fff", "center");
   }
 
-  // 대기 문구: 정중앙, 작은 글씨 (안경 인식되면 서서히 사라짐)
-  msgA += ((gActive && !status ? 0 : 1) - msgA) * 0.12;             // 인식 안 되면 언제든 표시
-  if (msgA > 0.01) {
-    const msg = status || "비치된 스마트 글라스를 착용 후 앞에 서주세요.";
-    textAlign(CENTER, CENTER); textSize(58); noStroke();
-    const tw = textWidth(msg), bw = tw + 160, bh = 150;
-    fill(0, 200 * msgA); rect(W / 2 - bw / 2, H / 2 - bh / 2, bw, bh, bh / 2);
-    fill(255, 255 * msgA); text(msg, W / 2, H / 2 - 4);
-  }
 
   // 손가락 포인터
   for (const f of fingers) { noFill(); stroke(255, 0, 80); strokeWeight(5); circle(f.x, f.y, 110); }
@@ -565,7 +569,11 @@ window.draw = function () {
   }
   if (fa > 0) { noStroke(); fill(0, fa * 255); rect(0, 0, width, height); }
 
+  push();                                                           // 카메라/문구도 5120x2880 좌표계로 (처음으로 버튼과 같은 기준)
+  translate((width - W * s) / 2, (height - H * s) / 2); scale(s);
   if (debug) drawCamera();
+  drawMsg();
+  pop();
 };
 
 // 길안내: 소실점 방향으로 좁아지는 직선, 아래→위로 드러남, 양끝은 투명
@@ -605,9 +613,7 @@ function drawHome() {
   }
   fill(42, 45, 49); noStroke();
   triangle(x + 38, cy - 2, x + 62, cy - 26, x + 86, cy - 2); rect(x + 46, cy - 2, 32, 24, 3);   // 집 아이콘
-  textAlign(LEFT, CENTER); textSize(44); textStyle(BOLD);
-  text("처음으로", x + 112, cy + 2);
-  textStyle(NORMAL);
+  txt("처음으로", x + 112, cy + 2, 44, 700, "#2A2D31");
 }
 
 /* ---------------- 장면 전환 / 영상 ---------------- */
@@ -690,13 +696,38 @@ function advance() {
   }
 }
 
+// 글꼴: Mac 은 Apple SD Gothic Neo(고딕) 우선. canvas 에 직접 그려서 글꼴 목록이 정상 적용됨
+const FONT = '"Apple SD Gothic Neo","Pretendard","Noto Sans KR","Malgun Gothic",sans-serif';
+function txt(str, x, y, size, weight, color, align = "left") {
+  const c = drawingContext; c.save();
+  c.font = `${weight} ${size}px ${FONT}`; c.textAlign = align; c.textBaseline = "middle"; c.fillStyle = color; c.fillText(str, x, y); c.restore();
+}
+const txtW = (str, size, weight) => { const c = drawingContext; c.save(); c.font = `${weight} ${size}px ${FONT}`; const w = c.measureText(str).width; c.restore(); return w; };
+
+// 아래 세 요소(카메라 미리보기, 안경 안내 문구, 처음으로 버튼)는 모두 5120x2880 화면 기준 좌표에 고정:
+// 모니터 크기/비율이 달라도 서로 겹치지 않고 같은 배치를 유지
+const CAM = { w: 320, h: 180, m: 80 };                 // 카메라 미리보기 크기, 화면 모서리 여백
+const camX = () => W - CAM.w - CAM.m, camY = () => H - CAM.h - CAM.m;
+
+// 카메라 미리보기 바로 위의 작은 안내 문구: 안경이 인식되면 사라짐 (안 써도 체험은 정상 작동)
+function drawMsg() {
+  msgA += ((status || !(glassesOn || forceGlasses) ? 1 : 0) - msgA) * 0.12;
+  if (msgA < 0.01) return;
+  const msg = status || "비치된 스마트 글라스를 착용 후 앞에 서주세요.";
+  const size = 26, padX = 24, h = 52;
+  const w = txtW(msg, size, 500) + padX * 2, x = W - CAM.m - w, y = camY() - 20 - h, c = drawingContext;
+  c.save(); c.globalAlpha = msgA; c.fillStyle = "rgba(0,0,0,0.8)";
+  c.beginPath(); c.roundRect ? c.roundRect(x, y, w, h, h / 2) : c.rect(x, y, w, h); c.fill(); c.restore();
+  txt(msg, x + padX, y + h / 2 + 1, size, 500, `rgba(255,255,255,${msgA})`);
+}
+
 // 우측 하단 카메라 미리보기 (글자 없음, 둥근 모서리)
 function drawCamera() {
-  const w = 160, h = 90, r = 8, m = 40, x = width - w - m, y = height - h - m;
+  const w = CAM.w, h = CAM.h, r = 16, x = camX(), y = camY();
   const c = drawingContext;
   const rr = () => { c.beginPath(); c.roundRect ? c.roundRect(x, y, w, h, r) : c.rect(x, y, w, h); };
   c.save();
-  c.shadowColor = "rgba(0,0,0,0.35)"; c.shadowBlur = 24; c.shadowOffsetY = 6;
+  c.shadowColor = "rgba(0,0,0,0.35)"; c.shadowBlur = 48; c.shadowOffsetY = 12;
   c.fillStyle = "#111"; rr(); c.fill();                              // 그림자 + 바탕
   c.shadowColor = "transparent"; c.shadowBlur = 0; c.shadowOffsetY = 0;
   rr(); c.clip();
@@ -704,10 +735,10 @@ function drawCamera() {
   if (video.readyState >= 2) c.drawImage(video, 0, 0, w, h);
   c.restore();
   c.save();
-  c.strokeStyle = "rgba(255,255,255,0.75)"; c.lineWidth = 2; rr(); c.stroke();   // 테두리
-  c.fillStyle = gActive ? "rgb(70,220,120)" : "rgba(255,255,255,0.55)";         // 안경 인식 표시 점
-  c.beginPath(); c.arc(x + 16, y + 16, 3.5, 0, Math.PI * 2); c.fill();
-  if (locked) { c.strokeStyle = "rgba(70,220,120,0.9)"; c.lineWidth = 1.5; c.beginPath(); c.arc(x + 16, y + 16, 7, 0, Math.PI * 2); c.stroke(); }   // 확정 표시 링
+  c.strokeStyle = "rgba(255,255,255,0.75)"; c.lineWidth = 4; rr(); c.stroke();   // 테두리
+  c.fillStyle = gActive ? "rgb(70,220,120)" : "rgba(255,255,255,0.55)";         // 사람 인식 표시 점
+  c.beginPath(); c.arc(x + 32, y + 32, 7, 0, Math.PI * 2); c.fill();
+  if (locked) { c.strokeStyle = "rgba(70,220,120,0.9)"; c.lineWidth = 3; c.beginPath(); c.arc(x + 32, y + 32, 14, 0, Math.PI * 2); c.stroke(); }   // 확정 표시 링
   c.restore();
 }
 
